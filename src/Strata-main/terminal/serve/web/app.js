@@ -709,8 +709,38 @@ function renderTotals(t) {
   const read = t.prompt_tokens - t.reused;
   const pSpeed = t.prompt_ms > 0 && read > 0 ? ` at ${fmt(read / (t.prompt_ms / 1000))} tok/s` : "";
   const oSpeed = t.decode_ms > 0 && t.output_tokens > 0 ? ` at ${fmt(t.output_tokens / (t.decode_ms / 1000), 1)} tok/s` : "";
+  const dAcc = (t.drafts_offered || 0) > 0
+    ? ` · draft acc ${fmt(100 * (t.drafts_accepted || 0) / t.drafts_offered, 1)}% (${fmt(t.drafts_accepted || 0)}/${fmt(t.drafts_offered)})`
+    : "";
   return `Since ${since}: ${fmt(t.requests)} requests · ${fmt(read)} prompt tokens read${pSpeed} (${fmt(t.reused)} reused) · ` +
-         `${fmt(t.output_tokens)} written${oSpeed}`;
+         `${fmt(t.output_tokens)} written${oSpeed}${dAcc}`;
+}
+
+// Per-card live rows for multi-GPU splits: the metric cards above summarize card 0, this table shows every card.
+function renderDualGpus(hw) {
+  const el = $("dual-gpu-panel");
+  if (!el) return;
+  const cards = [...((hw && hw.gpus) || [])].sort((a, b) => (a.index || 0) - (b.index || 0));
+  if (cards.length < 2) { el.hidden = true; return; }
+  el.hidden = false;
+  const rows = cards.map((g) => {
+    const util = Number.isFinite(g.util) ? fmt(g.util) : "–";
+    const uPct = Number.isFinite(g.util) ? Math.min(100, Math.max(0, g.util)) : 0;
+    const mem = Number.isFinite(g.mem_used) ? gb(g.mem_used) : "–";
+    const mTot = Number.isFinite(g.mem_total) ? gb(g.mem_total, 0) : "–";
+    const mPct = (g.mem_used && g.mem_total) ? Math.min(100, (100 * g.mem_used) / g.mem_total) : 0;
+    const temp = Number.isFinite(g.temp) ? `${fmt(g.temp)} °C` : "–";
+    const pw = Number.isFinite(g.power) ? `${fmt(g.power)} W${g.power_limit ? ` / ${fmt(g.power_limit)} W` : ""}` : "–";
+    const pv = g.pcie_gen_max || g.pcie_gen;
+    const link = pv ? `Gen${pv}${g.pcie_width ? ` x${g.pcie_width}` : ""}` : "–";
+    return `<tr><td><strong>GPU ${esc(g.index)}</strong> <span class="muted">${esc(g.name || "")}</span></td>` +
+           `<td class="num">${util}%<div class="st-progress dual-gpu-bar"><div class="st-progress__bar" style="width:${uPct}%"></div></div></td>` +
+           `<td class="num">${mem} / ${mTot} GB<div class="st-progress dual-gpu-bar"><div class="st-progress__bar" style="width:${mPct}%"></div></div></td>` +
+           `<td class="num">${temp}</td><td class="num">${pw}</td><td class="num">${link}</td></tr>`;
+  }).join("");
+  const html = `<div class="req-head"><h2 class="card-title">Per-GPU live status (双卡独立运行态)</h2><span class="muted">NVML · GPU load / VRAM / Temp / Power / PCIe</span></div>` +
+               `<div class="table-wrap"><table class="st-table dual-gpu-table"><thead><tr><th>Card</th><th class="num">GPU load</th><th class="num">VRAM</th><th class="num">Temp</th><th class="num">Power</th><th class="num">PCIe</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  if (el._snapshot !== html) { el.innerHTML = html; el._snapshot = html; }
 }
 /* The machine's PCIe link for the PCIe card: with several cards the one with the slowest link (gpu_pcie_bottleneck, which the server names
    from ONE card: its generation, width and the generation it can reach), else the top-level fields (one card, or a server from before it).
@@ -1001,6 +1031,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   if (!meter.hidden) meter.firstElementChild.style.width = `${Math.max(0, Math.min(100, 100 * ratio))}%`;
   // power and temperature averages (#4968); after the cards block above so that block stays self-contained
   renderHwAverages();
+  renderDualGpus(hw);
 
   // the model card (#4968, from PR #4968 by noahark): which model this is (the name appears nowhere else on this tab) and the averages of
   // the server's own totals since it started. Tooltips are plain title= text, like the rest of this tab.
@@ -1021,6 +1052,10 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
               "The average prompt and answer length of one request."]);
     avg.push(["Prompt reused", totals.prompt_tokens ? `${fmt((100 * totals.reused) / totals.prompt_tokens)}%` : "–",
               "How much of each prompt came from the engine's cache instead of being read again. High means follow-ups are fast."]);
+    if ((totals.drafts_offered || 0) > 0) {
+      avg.push(["Draft acc", `${fmt((100 * (totals.drafts_accepted || 0)) / totals.drafts_offered, 1)}%`,
+                `Draft acceptance since start: ${fmt(totals.drafts_accepted || 0)} accepted of ${fmt(totals.drafts_offered)} offered draft tokens. Higher is better for decode speed.`]);
+    }
     const t0 = totals.since ? timeStr(totals.since * 1000) : "–";
     avg.push(["Since", `${t0} · ${fmt(totals.requests)} requests`,
               "When this server began counting, and how many requests it has served. Loading or unloading the model does not reset it."]);
@@ -1048,13 +1083,16 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   // #5484: the VRAM hit rate column only when a request has one (a Mac and a model wholly in VRAM have no expert cache to hit)
   const anyHit = (reqShowAll ? requests : requests.slice(0, 12)).some((r) => r.hit_rate != null);
   $("req-hit").hidden = !anyHit;
+  const anyDraft = (reqShowAll ? requests : requests.slice(0, 12)).some((r) => (r.drafts_offered || 0) > 0);
+  const reqDraftTh = $("req-draft");
+  if (reqDraftTh) reqDraftTh.hidden = !anyDraft;
   // Retain focus, selections and scroll positions when a poll repeats the same rows.
   const visible = reqShowAll ? requests : requests.slice(0, 12);
-  const tableKey = JSON.stringify([visible, anyHit]);
+  const tableKey = JSON.stringify([visible, anyHit, anyDraft]);
   if (body._snapshot !== tableKey) {
     body._snapshot = tableKey;
     if (!requests.length) {
-      body.innerHTML = `<tr><td colspan="${anyHit ? 9 : 8}" class="muted">No requests yet</td></tr>`;
+      body.innerHTML = `<tr><td colspan="${(anyHit ? 9 : 8) + (anyDraft ? 1 : 0)}" class="muted">No requests yet</td></tr>`;
     } else {
       const badge = {stop: ["", "Done"], length: ["", "Max tokens"], cancel: ["st-badge--queued", "Stopped"],
                      disconnect: ["st-badge--queued", "Closed"], error: ["st-badge--error", "Error"],
@@ -1071,6 +1109,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
         const prefillRate = fresh > 0 && r.prompt_ms > 0 ? fresh / (r.prompt_ms / 1000) : null;
         return `<tr><td>${esc(t)}</td><td><span class="st-badge ${cls}">${esc(text)}</span>${proj}</td><td class="num">${fmt(r.prompt_tokens)}</td>
           <td class="num">${fmt(r.reused)}</td><td class="num">${fmt(r.output_tokens)}</td><td class="num">${fmt(prefillRate)}</td><td class="num">${fmt(r.output_tokens > 1 ? r.decode_tok_s : null, 1)}</td>
+          ${anyDraft ? `<td class="num" title="${fmt(r.drafts_accepted || 0)} / ${fmt(r.drafts_offered || 0)} draft tokens accepted">${(r.drafts_offered || 0) > 0 ? `${(100 * (r.drafts_accepted || 0) / r.drafts_offered).toFixed(1)}%` : "–"}</td>` : ""}
           ${anyHit ? `<td class="num">${hit}</td>` : ""}<td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
       }).join("");
     }

@@ -1848,6 +1848,12 @@ struct GlimmerEngine::Impl {
     uint8_t mg_graph_taps_state[kMaxDraft + 1] = {};
     cudaGraphExec_t mg_graph_no_taps[kMaxDraft + 1] = {};
     uint8_t mg_graph_no_taps_state[kMaxDraft + 1] = {};
+    // Separate dual-GPU CUDA Graph slots for sampling (LastRaw / AllRaw -> w.logits): greedy slots capture
+    // the bit-plane argmax shortcut which skips w.logits, so the two modes must never share an exec handle.
+    cudaGraphExec_t mg_graph_raw_taps[kMaxDraft + 1] = {};
+    uint8_t mg_graph_raw_taps_state[kMaxDraft + 1] = {};
+    cudaGraphExec_t mg_graph_raw_no_taps[kMaxDraft + 1] = {};
+    uint8_t mg_graph_raw_no_taps_state[kMaxDraft + 1] = {};
     CudaEventGuard ev_mg_bridge, ev_mg_pre, ev_mg_fork, ev_mg_join, ev_p2p_handoff;
     cudaGraphExec_t graph_draft = nullptr;
     cudaGraph_t graph_draft_raw = nullptr;
@@ -3724,6 +3730,10 @@ struct GlimmerEngine::Impl {
         for (int i = 1; i <= kMaxDraft; ++i) {
             if (mg_graph_taps[i])    { cudaGraphExecDestroy(mg_graph_taps[i]);    mg_graph_taps[i] = nullptr; }
             if (mg_graph_no_taps[i]) { cudaGraphExecDestroy(mg_graph_no_taps[i]); mg_graph_no_taps[i] = nullptr; }
+            if (mg_graph_raw_taps[i])    { cudaGraphExecDestroy(mg_graph_raw_taps[i]);    mg_graph_raw_taps[i] = nullptr; }
+            if (mg_graph_raw_no_taps[i]) { cudaGraphExecDestroy(mg_graph_raw_no_taps[i]); mg_graph_raw_no_taps[i] = nullptr; }
+            mg_graph_raw_taps_state[i] = 0;
+            mg_graph_raw_no_taps_state[i] = 0;
         }
         for (int i = 0; i < kBatchBucketCount; ++i) {
             if (graph_batch_greedy[i]) { cudaGraphExecDestroy(graph_batch_greedy[i]); graph_batch_greedy[i] = nullptr; }
@@ -4085,8 +4095,12 @@ struct GlimmerEngine::Impl {
         for (int i = 1; i <= kMaxDraft; ++i) {
             if (mg_graph_taps[i])    { cudaGraphExecDestroy(mg_graph_taps[i]);    mg_graph_taps[i] = nullptr; }
             if (mg_graph_no_taps[i]) { cudaGraphExecDestroy(mg_graph_no_taps[i]); mg_graph_no_taps[i] = nullptr; }
+            if (mg_graph_raw_taps[i])    { cudaGraphExecDestroy(mg_graph_raw_taps[i]);    mg_graph_raw_taps[i] = nullptr; }
+            if (mg_graph_raw_no_taps[i]) { cudaGraphExecDestroy(mg_graph_raw_no_taps[i]); mg_graph_raw_no_taps[i] = nullptr; }
             mg_graph_taps_state[i] = 0;
             mg_graph_no_taps_state[i] = 0;
+            mg_graph_raw_taps_state[i] = 0;
+            mg_graph_raw_no_taps_state[i] = 0;
         }
         for (int i = 0; i < kBatchBucketCount; ++i) {
             if (graph_batch_greedy[i]) { cudaGraphExecDestroy(graph_batch_greedy[i]); graph_batch_greedy[i] = nullptr; }
@@ -7641,14 +7655,19 @@ struct GlimmerEngine::Impl {
             forward_target_body(T, logit_mode, capture_taps, 0, -1, -1, dd ? &dec_ev : nullptr);
         };
 
-        // Dual-GPU CUDA Graphs over NVLink P2P (widths 1..kMaxDraft, greedy solo decode/verify).
+        // Dual-GPU CUDA Graphs over NVLink P2P (widths 1..kMaxDraft; greedy argmax and raw sampling logits
+        // use distinct graph slots because greedy takes the bit-plane argmax path that skips w.logits).
+        const bool mg_greedy_lm = (T == 1) ? (logit_mode == LogitMode::LastGreedyArgmax)
+                                           : (logit_mode == LogitMode::AllGreedyArgmax);
+        const bool mg_raw_lm   = (T == 1) ? (logit_mode == LogitMode::LastRaw)
+                                           : (logit_mode == LogitMode::AllRaw);
         if (!prof_ops_active && !has_cpu_ffn && !dec_diag && flags.multi_graph &&
-            model.num_gpus == 2 && pipe_p2p && T >= 1 && T <= kMaxDraft &&
-            ((T == 1 && logit_mode == LogitMode::LastGreedyArgmax) ||
-             (T > 1  && logit_mode == LogitMode::AllGreedyArgmax))) {
-            cudaGraphExec_t& g_exec = capture_taps ? mg_graph_taps[T] : mg_graph_no_taps[T];
-            uint8_t& g_state = capture_taps ? mg_graph_taps_state[T] : mg_graph_no_taps_state[T];
-            if (run_or_capture_dual_graph(g_exec, g_state, run_target, T)) {
+            model.num_gpus == 2 && pipe_p2p && T >= 1 && T <= kMaxDraft && (mg_greedy_lm || mg_raw_lm)) {
+            cudaGraphExec_t* mg_execs = mg_greedy_lm ? (capture_taps ? mg_graph_taps : mg_graph_no_taps)
+                                                    : (capture_taps ? mg_graph_raw_taps : mg_graph_raw_no_taps);
+            uint8_t* mg_states = mg_greedy_lm ? (capture_taps ? mg_graph_taps_state : mg_graph_no_taps_state)
+                                             : (capture_taps ? mg_graph_raw_taps_state : mg_graph_raw_no_taps_state);
+            if (run_or_capture_dual_graph(mg_execs[T], mg_states[T], run_target, T)) {
                 return;
             }
         }

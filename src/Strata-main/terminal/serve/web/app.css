@@ -808,3 +808,8 @@ body:has(#view-chat:not([hidden])) .st-toasts { top: calc(74px + env(safe-area-i
   .compact .st-header { padding-inline: 5px; }
   .compact .st-header__brand, .compact #pill { display: none; }
 }
+
+/* Per-GPU live status panel on Monitor (dual/multi-GPU) */
+.dual-gpu-card { margin-top: 14px; padding: 16px 18px; }
+.dual-gpu-table td { vertical-align: middle; }
+.dual-gpu-bar { margin-top: 4px; height: 5px; min-width: 88px; }
