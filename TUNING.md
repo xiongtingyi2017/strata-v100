@@ -214,7 +214,7 @@ Qwen4 同理换 `--profile qwen4 --url http://127.0.0.1:8084`（注意两套模�
 ```bat
 :: 例 1：测 Qwen4 原 prefill 行为（手动指定 STREAM_MIN=4096 覆盖模板默认）
 runtime\python\python.exe bench\bench_profile.py --profile qwen4 --spawn --port 8095 ^
-  --variant old-smin4096 --set-arg --prefill=auto ^
+  --variant old-smin4096 --set-arg=--prefill=auto ^
   --env STRATA_PREFILL_STREAM_MIN=4096 --env STRATA_PF_R16=0 --env STRATA_GDN_REC_WARP=0 ^
   --lengths 32768,65536 --samples 3
 
@@ -230,7 +230,7 @@ runtime\python\python.exe bench\bench_profile.py --profile glimmer --spawn --por
 ```
 常用参数说明：
 - `--env KEY=VAL`：可重复传入；设 `--env KEY=__UNSET__` 表示从环境字典中**删除**该键（测“未设置”语义时用）。
-- `--set-arg --prefill=16384`：覆盖模板 `args` 中的引擎参数（不带 `=` 表示删除该参数及其值）。
+- `--set-arg=--prefill=16384`：覆盖模板 `args` 中的引擎参数（注意外层必须用 `=` 连接，否则值以 `--` 开头会被 argparse 误判为选项；`--set-arg=--prefill` 不带内层 `=` 表示删除该参数及其值）。
 - `--flag --no-prefill-borrow`：追加无值的布尔型 flag。
 - `--timing`：拉起实例时自动加 `STRATA_PREFILL_TIMING=1`（Glimmer 额外加 `GLIMMER_PROFILE=1`），方便去 `bench/_bench_out/bench_<profile>_<port>.engine.log` 看分阶段耗时。
 - `--out <path.jsonl>`：指定结果文件位置（默认 `bench/_bench_out/results.jsonl`）。每条记录包含每次请求的 `prompt_tokens`、`cached_tokens`、`uncached_tokens`、`prompt_ms`、`prompt_tps`、`decode_tps` 以及每组中位数汇总 `summary`。
@@ -240,3 +240,20 @@ runtime\python\python.exe bench\bench_profile.py --profile glimmer --spawn --por
 ## 5. 若继续深挖，值得投入的两个方向（供社区参考）
 1. **Volta（sm_70）QSA `qsa select` 的 Tensor Core 选块核**：当前选块两遍法 `qsa select` 在 188K 已占单 stage 9.4% 且随长度平方增长，而官方 `qsa_block_scores_tc` 依赖 sm_80+ 路径。若用 Volta `wmma` 16×16×16（或编译期 `m8n8k4` 片段封装）写一个全层通用、通过 `qsa_select` 对等性测试的打分+早退核，对 200K+ 冷 prefill 比抠 MoE GEMM 更有空间。
 2. **预填槽位回填（`refill` ~890 ms）的主机拼装并行化**：目前每张卡的回填 staging 拼装由主线程串行 memcpy 完成（~400ms/卡）。若能将组装改多线程并行，或将回填任务挂到与下一轮 decode 重叠的后台流并加安全栅栏，短中上下文的端到端 prefill TTFT 还能砍掉近 1 秒，而**不需要**像 `--no-prefill-borrow` 那样永久牺牲专家缓存。
+
+---
+
+## 6. 双卡流水线窗口（`--pipeline-windows`）与 MTP 草稿落点（2026-12-27 实测）
+
+社区 fork（如 `jmnargi/Strata-V100`）常推荐 `--pipeline-windows 2` 配合把草稿层放到首卡（`STRATA_MTP_STAGE0=1`）。上游 0.1.96 已内置该特性，但源码中 `mtp_first` 默认只在 AMD HIP 下开启，CUDA 下默认放在末卡 GPU1 并打印警告。我们在 **2× Tesla V100 16GB（NVLink 300G 互联，PCIe 3.0 x8）+ `layer_split 20` + `--spec 5` + `STRATA_SPLIT_MTP_BATCH=1`** 下用 `bench/bench_profile.py --spawn` 做了隔离实例交叉 A/B/C（8K / 32K 纯冷提示词 `cached=0`，生成 256 token，合并多批次中位数）：
+
+| 方案 | 8K decode 中位数 (n=7/3/8) | 32K decode 中位数 | 32K 冷 prefill 中位数 | 结论 |
+|---|---|---|---|---|
+| **A：模板现状** `--pipeline-windows 2`（草稿在 GPU1） | **185.8 t/s** | **167.1 t/s** | **4562 t/s** | **最优，保持默认** |
+| **B：`STRATA_MTP_STAGE0=1`**（草稿挪到 GPU0） | 163.0 t/s（-12%） | 135.9 t/s（-19%） | 3994 t/s（-12%） | 明显负优化，**不要开** |
+| **C：关闭流水线** `--pipeline-windows 0`（C1/C2 两轮共 8 样本） | 166.4 t/s | 160.7 t/s | 4531 t/s | 比 A 慢 8%–10% |
+
+日志核对要点：
+- B 组草稿层确实移到了 CUDA0（CUDA0 草稿头预留从 `+0 MiB` 变为 `+178 MiB`，CUDA1 加载后剩余显存从 1.70 GiB 升至 3.20 GiB），两组的专家缓存槽位完全相同（双卡各 5120 slots、100% 常驻）。变慢与专家缓存容量无关：一是草稿链每步跨卡读取源 hidden rows 与流同步开销抵消了重叠收益；二是草稿 KV 的 prompt 预填挪到关键路径所在的 stage 0 上，拖慢了 `--prefill-pipe 1` 的首尾流水（32K 冷 prefill 从 ~4.56k 降到 ~4.0k t/s）。
+- 即使草稿在末卡 GPU1，`--pipeline-windows 2` 在我们 NVLink 双卡上仍比纯串行快 8%–10%（decode 中位数 185.8 / 167.1 对 166.4 / 160.7 t/s），说明上游“两段式分割流水线不如串行”的旧警告（基于 2× R9700 无 NVLink）不适用于 NVLink 双 V100。
+- 注意 decode 测试会被自然 EOS 提前截断（部分样本只生成 70–180 token 就结束），单样本波动可达 ±10%，因此务必用多轮交叉（A→C→A）合并中位数判断，单轮对比容易得出假阳性结论。
