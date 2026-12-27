@@ -278,6 +278,21 @@ def input_messages(req: dict) -> list[dict]:
             if item.get("call_id"):
                 unanswered.add(item.get("call_id"))
         elif kind in ("function_call_output", "custom_tool_call_output", "multi_agent_call_output", "tool_search_output"):
+            if kind == "function_call_output" and not item.get("call_id"):
+                # Codex goal / additional context sends a synthetic function_call_output carrying a `name`
+                # (e.g. namespace="agent", name="goal_objective") and no `call_id`: it is context for the next
+                # turn, not the result of a model tool call. Emit it as a labelled user context block so chat
+                # templates that require a tool result's name or matching tool_call_id accept it (and it never
+                # displaces or reorders real tool results).
+                ctx_name = item.get("name") if isinstance(item.get("name"), str) and item.get("name") else "context"
+                if isinstance(item.get("namespace"), str) and item["namespace"]:
+                    ctx_name = f"{item['namespace']}.{ctx_name}"
+                ctx_msg = {"role": "user",
+                           "content": f'<context name="{ctx_name}">\n{_tool_output(item, param)}\n</context>'}
+                open_turn = None
+                thinking.clear()
+                (held if unanswered else messages).append(ctx_msg)
+                continue
             if kind == "tool_search_output":         # declared below, once the results are in the model's order
                 messages.append({"role": "tool", "content": "", "_found": (item, param), "_call_id": item.get("call_id")})
             else:
