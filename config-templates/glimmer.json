@@ -1,0 +1,36 @@
+{
+  "exe": "bin/strata-glimmer.exe",
+  "args": [
+    "--model", "models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+    "--draft", "models/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+    "--mmproj", "models/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+    "--vision-mode", "cpu",
+    "--gpus", "2",
+    "--split-layer", "25",
+    "--host-selector", "1",
+    "--suffix", "1",
+    "--draft-k", "5",
+    "--ctx", "524288",
+    "--kv", "fp16",
+    "--kv-swa", "auto",
+    "--parallel", "1",
+    "--prefill-chunk", "1536"
+  ],
+  "tokenizer": "Strata-data/tokenizer/glimmer-30b",
+  "model_name": "muse-glimmer-1.5-30b-iq3xxs",
+  "arch": "muse-glimmer",
+  "reasoning_effort": "high",
+  "log": "logs/strata-glimmer.log",
+  "lib_dirs": ["bin"],
+  "port": 8083,
+  "cuda": 12,
+  "gpu": [0, 1],
+  "gpus_asked": true,
+  "parallel": 1,
+  "env": {
+    "GLIMMER_TP_FFN": "1",
+    "GLIMMER_SUFFIX_WIDE": "0",
+    "GLIMMER_HETERO_FFN": "1",
+    "GLIMMER_PREFILL_VLOAD": "1"
+  }
+}

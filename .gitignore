@@ -1,0 +1,48 @@
+# =====================================================================
+# Strata dual-V100 tuning repo - publish source, scripts, templates & docs only
+# Large binaries belong in GitHub Releases (GitHub rejects files > 100 MiB).
+# =====================================================================
+
+# ---- Model weights, packs, tokenizers & Strata data (tens of GB) ----
+/models/
+/models-pi/
+/Strata-data/
+/engine/
+/downloads/
+
+# ---- Bundled runtimes, external toolchains & prebuilt executables ----
+/runtime/
+/tools/
+/bin/
+*.exe
+*.dll
+*.pyd
+*.lib
+*.exp
+*.pdb
+
+# ---- Build intermediates & duplicate upstream source snapshots ----
+/build-qwen4-portable/
+/src/Strata-main/build-*/
+/src/Strata-0.2.44/
+/src/*.zip
+
+# ---- Runtime-generated configs (keep config-templates/*.json tracked!) ----
+/strata-glimmer.json
+/strata-qwen4.json
+*.log
+
+# ---- Archived scripts, logs, local caches & IDE files ----
+/legacy/
+/logs/
+/.screenshots/
+__pycache__/
+*.py[cod]
+.vs/
+.idea/
+.vscode/
+
+# ---- Old benchmark run outputs; keep only the clean benchmark script ----
+# (all files remain on your local disk; this only controls what git tracks)
+/bench/*
+!/bench/bench_profile.py
