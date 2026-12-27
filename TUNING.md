@@ -193,7 +193,7 @@
 | 脚本 / 文件 | 作用 |
 |---|---|
 | `start-glimmer.bat` | 启动 Glimmer 生产配置（端口 8083，自动开浏览器，端口与 `--port` 可在脚本内调整） |
-| `start-qwen4.bat` | 启动 Qwen4 生产配置（端口 8084，自动加载本指南 3.2 节的新 prefill env） |
+| `start-qwen4.bat` | 启动 Qwen4 生产配置（与 Glimmer 统一端口 8083，切换前先停旧服务；自动加载本指南 3.2 节的新 prefill env） |
 | `stop-services.bat` | 用包内 `psutil` 精确停掉**本目录** `bin/` 和便携 Python 下的模型相关进程（约 3 秒清零，不误杀其他目录程序，不依赖 PowerShell `taskkill` 或 `PATHEXT`） |
 | `launch.py` | 统一启动器：按当前文件夹自动从 `config-templates/` 生成绝对路径 JSON；按物理内存自动缩放 Qwen4 KV 内存缓存槽位；`python launch.py check` 做离线自检（不起模型、不占显存） |
 | `build-engine.bat` | `build-engine.bat glimmer` 或 `build-engine.bat qwen4-portable` 重新编译并更新 `bin/` 下的 exe |
@@ -207,7 +207,7 @@ runtime\python\python.exe bench\bench_profile.py ^
   --profile glimmer --url http://127.0.0.1:8083 ^
   --variant baseline --lengths 8192,32768,65536 --samples 3 --max-tokens 64
 ```
-Qwen4 同理换 `--profile qwen4 --url http://127.0.0.1:8084`（注意两套模型不能同时占用双卡运行）。
+Qwen4 同理换 `--profile qwen4 --url http://127.0.0.1:8083`（两套模型默认都用 8083，且不能同时占用双卡运行，切换前必须先停掉旧服务）。
 
 **模式 B：隔离拉起临时实例，对比不同 env / 参数组合（测完自动只杀该实例进程树）**
 先确保没有其他模型占满双卡显存（可先运行 `stop-services.bat` 停掉生产服务，测完再启动）。

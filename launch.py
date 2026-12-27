@@ -2,7 +2,7 @@
 
 Usage:
     python launch.py glimmer [--port 8083] [--open]
-    python launch.py qwen4   [--port 8084] [--open]
+    python launch.py qwen4   [--port 8083] [--open]
     python launch.py stop
 
 Every run regenerates strata-<profile>.json from config-templates/<profile>.json
@@ -37,7 +37,7 @@ PATH_FLAGS = {
 
 PROFILES = {
     "glimmer": {"default_port": 8083, "title": "Muse-Glimmer 1.5 30B IQ3_XXS"},
-    "qwen4": {"default_port": 8084, "title": "Qwen4-35B-A3B UD-IQ4_XS"},
+    "qwen4": {"default_port": 8083, "title": "Qwen4-35B-A3B UD-IQ4_XS"},
 }
 
 

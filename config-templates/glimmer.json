@@ -20,6 +20,9 @@
   "model_name": "muse-glimmer-1.5-30b-iq3xxs",
   "arch": "muse-glimmer",
   "reasoning_effort": "high",
+  "sampling": {
+    "temperature": 0
+  },
   "log": "logs/strata-glimmer.log",
   "lib_dirs": ["bin"],
   "port": 8083,

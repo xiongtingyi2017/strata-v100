@@ -15,7 +15,7 @@
 | 操作 | 脚本 | 默认地址 |
 |---|---|---|
 | 启动 Glimmer（生产） | 双击 `start-glimmer.bat` | `http://127.0.0.1:8083` |
-| 启动 Qwen4（生产） | 双击 `start-qwen4.bat` | `http://127.0.0.1:8084` |
+| 启动 Qwen4（生产） | 双击 `start-qwen4.bat`（与 Glimmer 同为 8083，切换前先停旧服务） | `http://127.0.0.1:8083` |
 | 停止本目录全部模型进程 | 双击 `stop-services.bat` | — |
 | 导出精简运行包（迁移到新机器） | 双击 `export-for-migration.bat` | — |
 | 重新编译引擎（需 VS 2022 C++ 与 CUDA 12.x） | `build-engine.bat glimmer` 或 `build-engine.bat qwen4-portable` | — |

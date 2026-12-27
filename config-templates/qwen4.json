@@ -46,7 +46,7 @@
   },
   "log": "logs/strata-qwen4.log",
   "lib_dirs": ["bin"],
-  "port": 8084,
+  "port": 8083,
   "cuda": 12,
   "gpu": [0, 1],
   "gpus_asked": true,

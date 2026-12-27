@@ -86,7 +86,7 @@ def main() -> int:
     spec = importlib.util.spec_from_file_location("bundle_launch", str(dst / "launch.py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    for prof, port in (("glimmer", 8083), ("qwen4", 8084)):
+    for prof, port in (("glimmer", 8083), ("qwen4", 8083)):
         cfg = json.loads((dst / "config-templates" / f"{prof}.json").read_text(encoding="utf-8"))
         cfg["port"] = port
         cfg = mod.resolve_cfg_paths(cfg, prof)
