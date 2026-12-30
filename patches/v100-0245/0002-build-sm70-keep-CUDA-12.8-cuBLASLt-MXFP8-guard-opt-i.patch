@@ -1,0 +1,91 @@
+From 578955a703824037fae1cee444f460ede4141659 Mon Sep 17 00:00:00 2001
+From: Local V100 <local@localhost>
+Date: Wed, 30 Dec 2026 09:22:21 +0800
+Subject: [PATCH 2/5] build(sm70): keep CUDA 12.8 cuBLASLt MXFP8 guard; opt-in
+ STRATA_SPLIT_PF_PER_1K_MIB (PR #8418)
+
+---
+ engine/cmake/backends/cuda.cmake     |  2 +-
+ engine/src/program/generate.cpp      |  7 +++++-
+ terminal/data/settings-register.json | 33 ++++++++++++++++++++++++++++
+ 3 files changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/engine/cmake/backends/cuda.cmake b/engine/cmake/backends/cuda.cmake
+index ac7cfad..21974c1 100644
+--- a/engine/cmake/backends/cuda.cmake
++++ b/engine/cmake/backends/cuda.cmake
+@@ -88,7 +88,7 @@ macro(strata_cuda_toolchain)
+   message(STATUS "Strata: CUDA enabled, arch ${CMAKE_CUDA_ARCHITECTURES}")
+   set(_strata_gpu_runtime_target CUDA::cudart)
+   set(_strata_gpu_blas_target CUDA::cublas)
+-  if(TARGET CUDA::cublasLt AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
++  if(TARGET CUDA::cublasLt AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
+     list(APPEND _strata_gpu_blas_target CUDA::cublasLt)
+     add_compile_definitions(STRATA_CUBLASLT_MXFP8=1)
+     message(STATUS "Strata: CUDA ${CMAKE_CUDA_COMPILER_VERSION} cuBLASLt MXFP8 (VEC32_UE8M0) dense prefill enabled")
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index d761ae2..036550a 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -9123,8 +9123,13 @@ int main(int argc, char** argv) {
+             : 0;
+     if (split_ring_mib > 0) strata::prefill::Prefill::set_ring_override(96);
+     if (o.prefill_pipe >= 0.0) strata::prefill::Prefill::set_pipe(o.prefill_pipe);
++    const int64_t pf_per_1k = [] {
++        const char* v = std::getenv("STRATA_SPLIT_PF_PER_1K_MIB");
++        const int n = v != nullptr ? std::atoi(v) : 0;
++        return n > 0 ? static_cast<int64_t>(n) : static_cast<int64_t>(680);
++    }();
+     const int64_t split_pf_mib =
+-        (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 + split_ring_mib : 0;
++        (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * pf_per_1k) / 1024 + split_ring_mib : 0;
+     // ---- WHAT A STAGE RESERVES, AND ON WHICH STAGE.  The flat 1 GiB this used to withhold from EVERY stage
+     // after the first was booked "for its windows and the drafter", but the windows measure 75 MiB ("window up
+     // to 6 tokens, 74.1 MiB of device buffers", on every boot) and the drafter is loaded on ONE stage - the
+diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
+index 1109c51..f355a14 100644
+--- a/terminal/data/settings-register.json
++++ b/terminal/data/settings-register.json
+@@ -104511,6 +104511,39 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_SPLIT_PF_PER_1K_MIB",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/program/generate.cpp",
++     "line": 9127,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "int",
++   "default_state": "680",
++   "code_default": "680",
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [],
++   "first_commit": "",
++   "first_date": "",
++   "since": "",
++   "last_commit": "",
++   "last_date": "",
++   "status": "opt-in",
++   "owner": "program",
++   "note": "Opt-in: override the split-stage prefill scratch estimate (MiB per 1024 prefill chunk tokens, default 680) for narrower models such as Qwen4 q4_lite to avoid over-reserving VRAM and needlessly evicting experts.",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_SPLIT_RING",
+    "backends": [
+-- 
+2.54.0.windows.1
+

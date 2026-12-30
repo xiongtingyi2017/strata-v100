@@ -257,3 +257,17 @@ runtime\python\python.exe bench\bench_profile.py --profile glimmer --spawn --por
 - B 组草稿层确实移到了 CUDA0（CUDA0 草稿头预留从 `+0 MiB` 变为 `+178 MiB`，CUDA1 加载后剩余显存从 1.70 GiB 升至 3.20 GiB），两组的专家缓存槽位完全相同（双卡各 5120 slots、100% 常驻）。变慢与专家缓存容量无关：一是草稿链每步跨卡读取源 hidden rows 与流同步开销抵消了重叠收益；二是草稿 KV 的 prompt 预填挪到关键路径所在的 stage 0 上，拖慢了 `--prefill-pipe 1` 的首尾流水（32K 冷 prefill 从 ~4.56k 降到 ~4.0k t/s）。
 - 即使草稿在末卡 GPU1，`--pipeline-windows 2` 在我们 NVLink 双卡上仍比纯串行快 8%–10%（decode 中位数 185.8 / 167.1 对 166.4 / 160.7 t/s），说明上游“两段式分割流水线不如串行”的旧警告（基于 2× R9700 无 NVLink）不适用于 NVLink 双 V100。
 - 注意 decode 测试会被自然 EOS 提前截断（部分样本只生成 70–180 token 就结束），单样本波动可达 ±10%，因此务必用多轮交叉（A→C→A）合并中位数判断，单轮对比容易得出假阳性结论。
+
+---
+
+## 7. Strata 0.2.45 升级与 Glimmer 长上下文深度优化（2026-12-30 实测）
+
+完整数据、机理、外部方案核查与回滚步骤见专项报告：[Strata-0245-V100调优与长上下文优化.md](Strata-0245-V100调优与长上下文优化.md)。0.2.45 对应的源码改动不在本仓库 `src/Strata-main`（仍为 0.2.44）上直接混改，而是通过 [patches/v100-0245/](patches/v100-0245/) 提供已验证的标准补丁与增量 git bundle（上游 `v0.2.45` `233fe3b` → 本地 `40c950c`）。
+
+核心实测结论（2× V100 sm_70，`--kv fp16`）：
+1. **Decode 注意力 v2 内核（`GLIMMER_DECODE_ATTN_V2=1`）**：`k_split_attention70_v2` 用向量化 fragment 加载 + 寄存器在线 softmax + 双缓冲预取 + `load_p_shfl` 把每 64-key tile 压缩到 1 次 barrier，327K 单层注意力快 50–60%（误差 ~1e-8，输出无损）。端到端：32 万代码冷提示 decode **43.0 → 72.3 t/s（+68%）**，32 万中文对话 decode **61.0/63.6 → 80.8/84.9 t/s（+33~35%）**。
+2. **`draft-k=7` 是长文与代码任务的甜点**：32 万代码 decode 72.3 t/s 追平 K5 并明显优于 K9（64.5 t/s），同时 16K/32K 代码改写任务 decode 达 **195.8 / 174.3 t/s**（优于旧 K9 的 192.3 / 171.9）。
+3. **`--split-layer` 25 → 26 均衡双卡预填流水**：原切分 GPU0/GPU1 为 25/27 层（6/7 全局层），GPU1 偏重；26 实现 26/26 层均衡且保持 6/7 全局层方向，32 万冷 prefill **1510.8 → 1551.0 t/s（+2.65%）**，16K 预填同步 +2.4%。`split=28`（7/6 全局层）反而掉预填 8.5%。
+4. **Glimmer `--kv-swa` / `--kv` 保持 fp16 与 KV 常驻显存**：当前构建 Solo 模式全局 KV 启动即预分配，13 个全局层在 320K 仅占约 3.2 GB，不存在外部方案所述的“KV 溢出到 host / Graph OOM”问题。
+5. **Qwen4 `--prefill 4096`**（0.2.45 `q4_lite` 引擎实测）：7.4K / 8.1K 预填提升 +43% / +25%，16K +13%，41K +8.4%，decode 不回退；220K 极端冷预填 -6.2%（已写入便携 `qwen4.json`）。
+6. **经验证未采纳**：Prefill 16-token/CTA 共享 KV 核（慢 33%）、Prefill `kLd` 改 136/152/160（慢 13–28%）、去 `shfl.sync` CALL 桩的 v3（decode v3 因失去非活跃 warp 跳过快照反而慢 12–22%；prefill v3 逐位一致但速度持平）、PTX `ld.global.cs/.nc/.cg` 缓存提示（与默认持平或略慢）、`--draft-min-prob`（D2H 同步拖慢）。

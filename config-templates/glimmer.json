@@ -6,10 +6,10 @@
     "--mmproj", "models/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
     "--vision-mode", "cpu",
     "--gpus", "2",
-    "--split-layer", "25",
+    "--split-layer", "26",
     "--host-selector", "1",
     "--suffix", "1",
-    "--draft-k", "5",
+    "--draft-k", "7",
     "--ctx", "524288",
     "--kv", "fp16",
     "--kv-swa", "auto",
@@ -34,6 +34,9 @@
     "GLIMMER_TP_FFN": "1",
     "GLIMMER_SUFFIX_WIDE": "0",
     "GLIMMER_HETERO_FFN": "1",
-    "GLIMMER_PREFILL_VLOAD": "1"
+    "GLIMMER_PREFILL_VLOAD": "1",
+    "GLIMMER_DECODE_ATTN_V2": "1",
+    "GLIMMER_KV_SPLITS_T1": "40",
+    "GLIMMER_KV_SPLITS_T16": "40"
   }
 }

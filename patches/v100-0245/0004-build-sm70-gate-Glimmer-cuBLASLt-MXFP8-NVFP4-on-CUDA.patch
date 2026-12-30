@@ -1,0 +1,40 @@
+From d1ced6ac35815b27e0d97938db5072588a7e8488 Mon Sep 17 00:00:00 2001
+From: Local V100 <local@localhost>
+Date: Wed, 30 Dec 2026 09:27:34 +0800
+Subject: [PATCH 4/5] build(sm70): gate Glimmer cuBLASLt MXFP8/NVFP4 on CUDA >=
+ 12.9 (CUDA 12.8 fix)
+
+---
+ engine/src/glimmer/glimmer_mxfp8_prefill.cuh | 2 +-
+ engine/src/glimmer/glimmer_nvfp4_prefill.cuh | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/glimmer/glimmer_mxfp8_prefill.cuh b/engine/src/glimmer/glimmer_mxfp8_prefill.cuh
+index e40e57d..c77c31b 100644
+--- a/engine/src/glimmer/glimmer_mxfp8_prefill.cuh
++++ b/engine/src/glimmer/glimmer_mxfp8_prefill.cuh
+@@ -23,7 +23,7 @@
+ #include <cstdint>
+ #include <unordered_map>
+ 
+-#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
++#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12090)
+ #define GLIMMER_MXFP8_HAS_TOOLKIT 1
+ #else
+ #define GLIMMER_MXFP8_HAS_TOOLKIT 0
+diff --git a/engine/src/glimmer/glimmer_nvfp4_prefill.cuh b/engine/src/glimmer/glimmer_nvfp4_prefill.cuh
+index 68a675d..4cc8e04 100644
+--- a/engine/src/glimmer/glimmer_nvfp4_prefill.cuh
++++ b/engine/src/glimmer/glimmer_nvfp4_prefill.cuh
+@@ -20,7 +20,7 @@
+ #include <cuda_fp16.h>
+ #include <cuda_fp8.h>
+ #include <cuda_runtime.h>
+-#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
++#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12090)
+ #include <cuda_fp4.h>
+ #define GLIMMER_NVFP4LT_HAS_TOOLKIT 1
+ #else
+-- 
+2.54.0.windows.1
+

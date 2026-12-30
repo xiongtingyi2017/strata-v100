@@ -9,7 +9,7 @@
     "--expert-cache", "auto",
     "--expert-profile", "Strata-data/models/qwen4-35b-a3b/prepared/UD-IQ4_XS/expert-profile-40x256.bin",
     "--pipeline-windows", "2",
-    "--prefill", "auto",
+    "--prefill", "4096",
     "--prefill-pipe", "1",
     "--spec", "5",
     "--spec-min-p", "0.5",

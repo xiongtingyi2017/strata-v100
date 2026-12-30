@@ -1,0 +1,327 @@
+From 40c950c00dded8e1ed4267687add9a71c3e7911b Mon Sep 17 00:00:00 2001
+From: local-v100 <local@strata.local>
+Date: Wed, 30 Dec 2026 13:07:12 +0800
+Subject: [PATCH 5/5] [Engine] opt-in Glimmer Volta split-KV decode/verify
+ attention v2 (GLIMMER_DECODE_ATTN_V2)
+
+---
+ engine/src/glimmer/glimmer_attn70_v2.cuh | 251 +++++++++++++++++++++++
+ engine/src/glimmer/glimmer_engine.cu     |  30 ++-
+ 2 files changed, 276 insertions(+), 5 deletions(-)
+ create mode 100644 engine/src/glimmer/glimmer_attn70_v2.cuh
+
+diff --git a/engine/src/glimmer/glimmer_attn70_v2.cuh b/engine/src/glimmer/glimmer_attn70_v2.cuh
+new file mode 100644
+index 0000000..cf9619e
+--- /dev/null
++++ b/engine/src/glimmer/glimmer_attn70_v2.cuh
+@@ -0,0 +1,251 @@
++#pragma once
++// Candidate Volta sm_70 split-KV decode/verify attention v2 (experimental, benchmarked in microbench first).
++// Reuses prefill70's vectorized fragment loads + register online-softmax + shuffle P repack + double-buffered K/V prefetch.
++// Output partials layout matches k_split_attention70 so launch_gqa_split_reduce is unchanged.
++
++#include <cuda_fp16.h>
++#include <mma.h>
++#include "glimmer_kernels.cuh"
++#include "glimmer_prefill70.cuh"
++
++namespace strata::glimmer::kernels {
++
++namespace split70v2 {
++constexpr int kKT = 64;
++constexpr int kLdKV = 136;
++constexpr int kTileBytes = 2 * kKT * kLdKV * 2;              // 34816 B per K+V tile buffer
++constexpr int kWarps = 8;
++constexpr int kStageBytes = 16 * 16 * 4;                     // 1024 B per warp o-staging
++constexpr int kMLBytes = 32 * 4 * 4;                         // 512 B per warp m/l staging (4 floats/thread)
++constexpr int kSmemBytes = 2 * kTileBytes + kWarps * (kStageBytes + kMLBytes); // 69632 + 12288 = 81920 B (< 96 KiB)
++}  // namespace split70v2
++
++template <bool kQ8>
++__global__ void __launch_bounds__(split70v2::kWarps * 32, 1) k_split_attention70_v2(
++    const float* __restrict__ q, const void* __restrict__ cache_k, const void* __restrict__ cache_v,
++    float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
++    const int* __restrict__ d_pos, int T, int n_head, int n_kv, int sw_win, int kv_cap, float scale, int splits) {
++#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 700)
++    using namespace nvcuda;
++    using namespace split70v2;
++    constexpr int kDim = 128, kHpk = 16;
++    constexpr int kSteps = kKT * (kDim / 8) / (kWarps * 32);
++    extern __shared__ __align__(128) unsigned char smem[];
++    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
++    auto tile_k = [&](int b) { return reinterpret_cast<__half*>(smem + b * kTileBytes); };
++    auto tile_v = [&](int b) { return reinterpret_cast<__half*>(smem + b * kTileBytes) + kKT * kLdKV; };
++
++    const int pos0 = *d_pos, row_base = static_cast<int>(blockIdx.x) * kWarps, row = row_base + warp;
++    const int kv_h = static_cast<int>(blockIdx.y), h_base = kv_h * kHpk, nv = n_kv * kDim;
++    const int kv_mask = sw_pow2_mask(kv_cap);
++    const bool row_ok = row < T;
++    const int k_end = pos0 + row + 1, k_beg = (sw_win > 0 && k_end > sw_win) ? k_end - sw_win : 0;
++    const int all_beg = (sw_win > 0 && pos0 + row_base + 1 > sw_win) ? pos0 + row_base + 1 - sw_win : 0;
++    const int all_end = pos0 + min(T, row_base + kWarps);
++    const int per = ((all_end - all_beg + kKT - 1) / kKT + splits - 1) / splits * kKT;
++    const int split = static_cast<int>(blockIdx.z);
++    const int blk_beg = all_beg + split * per;
++    const int blk_end = min(all_end, blk_beg + per);
++
++    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> qa[8];
++    wmma::fragment<wmma::accumulator, 16, 16, 16, float> o[8];
++#pragma unroll
++    for (int dt = 0; dt < 8; ++dt) wmma::fill_fragment(o[dt], 0.0f);
++    if (row_ok) {
++        __half* s_q = reinterpret_cast<__half*>(smem) + warp * 16 * kLdKV;
++        const float* qp = q + (static_cast<size_t>(row) * n_head + h_base) * kDim;
++        for (int i = lane; i < 16 * 32; i += 32) {
++            const int r = i >> 5, c = (i & 31) * 4;
++            const float4 v = *reinterpret_cast<const float4*>(qp + r * kDim + c);
++            __half2* dst = reinterpret_cast<__half2*>(s_q + r * kLdKV + c);
++            dst[0] = __floats2half2_rn(v.x, v.y);
++            dst[1] = __floats2half2_rn(v.z, v.w);
++        }
++        __syncwarp();
++#pragma unroll
++        for (int kc = 0; kc < 8; ++kc) {
++            prefill70::load_a_row_vec(qa[kc], s_q + kc * 16, kLdKV);
++        }
++    }
++    __syncthreads();
++
++    struct Moving { int4 k, v; };
++    Moving mv[kSteps];
++    const int stride = kQ8 ? kv8_stride(n_kv, kDim) : nv * 2;
++    auto fetch = [&](int kt0) {
++#pragma unroll
++        for (int s = 0; s < kSteps; ++s) {
++            const int idx = tid + s * kWarps * 32, t = kt0 + (idx >> 4), e = kv_h * kDim + (idx & 15) * 8;
++            mv[s].k = mv[s].v = make_int4(0, 0, 0, 0);
++            if (t >= blk_end) continue;
++            const size_t at = static_cast<size_t>(sw_slot_fast(t, kv_cap, kv_mask)) * stride;
++            const int8_t* kc = static_cast<const int8_t*>(cache_k) + at;
++            const int8_t* vc = static_cast<const int8_t*>(cache_v) + at;
++            if constexpr (kQ8) {
++                const int2 kb = *reinterpret_cast<const int2*>(kc + e), vb = *reinterpret_cast<const int2*>(vc + e);
++                mv[s].k = make_int4(kb.x, kb.y, *reinterpret_cast<const unsigned short*>(kc + nv + (e >> 5) * 2), 0);
++                mv[s].v = make_int4(vb.x, vb.y, *reinterpret_cast<const unsigned short*>(vc + nv + (e >> 5) * 2), 0);
++            } else {
++                mv[s].k = *reinterpret_cast<const int4*>(kc + e * 2);
++                mv[s].v = *reinterpret_cast<const int4*>(vc + e * 2);
++            }
++        }
++    };
++    auto widen = [](const int4& b) {
++        if constexpr (!kQ8) return b;
++        const unsigned short bits = static_cast<unsigned short>(b.z);
++        const half2 sc2 = __half2half2(*reinterpret_cast<const __half*>(&bits));
++        const half2 bias = __float2half2_rn(-1152.0f);
++        const uint32_t magic = 0x64646464u;
++        const uint32_t x0 = static_cast<uint32_t>(b.x) ^ 0x80808080u;
++        const uint32_t x1 = static_cast<uint32_t>(b.y) ^ 0x80808080u;
++        __align__(16) half2 h[4];
++        const uint32_t p0 = __byte_perm(x0, magic, 0x4140u), p1 = __byte_perm(x0, magic, 0x4342u);
++        const uint32_t p2 = __byte_perm(x1, magic, 0x4140u), p3 = __byte_perm(x1, magic, 0x4342u);
++        h[0] = __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p0), bias), sc2);
++        h[1] = __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p1), bias), sc2);
++        h[2] = __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p2), bias), sc2);
++        h[3] = __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p3), bias), sc2);
++        return *reinterpret_cast<const int4*>(h);
++    };
++    auto land = [&](int b) {
++#pragma unroll
++        for (int s = 0; s < kSteps; ++s) {
++            const int idx = tid + s * kWarps * 32, at = (idx >> 4) * kLdKV + (idx & 15) * 8;
++            *reinterpret_cast<int4*>(tile_k(b) + at) = widen(mv[s].k);
++            *reinterpret_cast<int4*>(tile_v(b) + at) = widen(mv[s].v);
++        }
++    };
++
++    const int r0 = (lane & 1) + ((lane >> 4) & 1) * 4 + ((lane >> 2) & 1) * 8;
++    const int c0 = ((lane >> 1) & 1) * 2 + ((lane >> 3) & 1) * 8;
++    const float lscale = scale * 1.4426950408889634f;
++    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
++
++    fetch(blk_beg);
++    land(0);
++    __syncthreads();
++    int b = 0;
++    for (int kt0 = blk_beg; kt0 < blk_end; kt0 += kKT, b ^= 1) {
++        const bool more = kt0 + kKT < blk_end;
++        if (more) fetch(kt0 + kKT);
++        if (row_ok && kt0 < k_end && kt0 + kKT > k_beg) {
++            wmma::fragment<wmma::accumulator, 16, 16, 16, float> sf[kKT / 16];
++#pragma unroll
++            for (int nt = 0; nt < kKT / 16; ++nt) wmma::fill_fragment(sf[nt], 0.0f);
++#pragma unroll
++            for (int kc = 0; kc < 8; ++kc) {
++#pragma unroll
++                for (int nt = 0; nt < kKT / 16; ++nt) {
++                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> kb;
++                    prefill70::load_b_col_vec(kb, tile_k(b) + nt * 16 * kLdKV + kc * 16, kLdKV);
++                    wmma::mma_sync(sf[nt], qa[kc], kb, sf[nt]);
++                }
++            }
++            const bool whole = kt0 >= k_beg && kt0 + kKT <= k_end;
++            float mx[2] = {-INFINITY, -INFINITY};
++#pragma unroll
++            for (int nt = 0; nt < kKT / 16; ++nt) {
++#pragma unroll
++                for (int e = 0; e < 8; ++e) {
++                    float x = sf[nt].x[e] * lscale;
++                    if (!whole) {
++                        const int t = kt0 + nt * 16 + c0 + (e & 1) + (e & 4);
++                        if (t < k_beg || t >= k_end) x = -INFINITY;
++                    }
++                    sf[nt].x[e] = x;
++                    mx[(e >> 1) & 1] = fmaxf(mx[(e >> 1) & 1], x);
++                }
++            }
++            float al[2];
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2));
++                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 8));
++                const float n = fmaxf(m[i], mx[i]);
++                al[i] = prefill70::ex2_ftz(m[i] - n);
++                m[i] = n;
++                l[i] *= al[i];
++            }
++#pragma unroll
++            for (int nt = 0; nt < kKT / 16; ++nt) {
++#pragma unroll
++                for (int g = 0; g < 4; ++g) {
++                    const int i = g & 1;
++                    const float p0 = prefill70::ex2_ftz(sf[nt].x[2 * g] - m[i]);
++                    const float p1 = prefill70::ex2_ftz(sf[nt].x[2 * g + 1] - m[i]);
++                    l[i] += p0 + p1;
++                    sf[nt].x[2 * g] = p0;
++                    sf[nt].x[2 * g + 1] = p1;
++                }
++            }
++#pragma unroll
++            for (int dt = 0; dt < 8; ++dt) {
++#pragma unroll
++                for (int e = 0; e < 8; ++e) o[dt].x[e] *= al[(e >> 1) & 1];
++            }
++#pragma unroll
++            for (int kk = 0; kk < kKT / 16; ++kk) {
++                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> pa;
++                prefill70::load_p_shfl(pa, sf[kk]);
++#pragma unroll
++                for (int dt = 0; dt < 8; ++dt) {
++                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> vb;
++                    prefill70::load_b_row_vec(vb, tile_v(b) + kk * 16 * kLdKV + dt * 16, kLdKV);
++                    wmma::mma_sync(o[dt], pa, vb, o[dt]);
++                }
++            }
++        }
++        if (more) land(b ^ 1);
++        __syncthreads();
++    }
++
++    // Epilogue: finish cross-lane sum of l across the 4-lane group (same shuffles as prefill70 final step).
++    if (row_ok) {
++        l[0] += __shfl_xor_sync(0xffffffffu, l[0], 2);
++        l[0] += __shfl_xor_sync(0xffffffffu, l[0], 8);
++        l[1] += __shfl_xor_sync(0xffffffffu, l[1], 2);
++        l[1] += __shfl_xor_sync(0xffffffffu, l[1], 8);
++    }
++    if (!row_ok) return;
++    unsigned char* base = smem + 2 * kTileBytes;
++    float* s_stage = reinterpret_cast<float*>(base) + warp * 256;
++    wmma::fragment<wmma::accumulator, 16, 16, 16, float> mf, lf;
++#pragma unroll
++    for (int e = 0; e < 8; ++e) {
++        mf.x[e] = m[(e >> 1) & 1] * 0.6931471805599453f;
++        lf.x[e] = l[(e >> 1) & 1];
++    }
++    wmma::store_matrix_sync(s_stage, mf, 16, wmma::mem_row_major);
++    __syncwarp();
++    if (lane < 16) {
++        const size_t p = (static_cast<size_t>(row) * n_head + kv_h * kHpk + lane) * splits + split;
++        part_m[p] = s_stage[lane * 16];
++    }
++    __syncwarp();
++    wmma::store_matrix_sync(s_stage, lf, 16, wmma::mem_row_major);
++    __syncwarp();
++    if (lane < 16) {
++        const size_t p = (static_cast<size_t>(row) * n_head + kv_h * kHpk + lane) * splits + split;
++        part_l[p] = s_stage[lane * 16];
++    }
++#pragma unroll
++    for (int dt = 0; dt < 8; ++dt) {
++        wmma::store_matrix_sync(s_stage, o[dt], 16, wmma::mem_row_major);
++        __syncwarp();
++        if (lane < 16) {
++            const int r = lane;
++            const size_t p = (static_cast<size_t>(row) * n_head + kv_h * kHpk + r) * splits + split;
++            float* dst = part_o + p * kDim + dt * 16;
++#pragma unroll
++            for (int c = 0; c < 16; ++c) dst[c] = s_stage[r * 16 + c];
++        }
++        __syncwarp();
++    }
++#else
++    (void)q; (void)cache_k; (void)cache_v; (void)part_o; (void)part_m; (void)part_l;
++    (void)d_pos; (void)T; (void)n_head; (void)n_kv; (void)sw_win; (void)kv_cap; (void)scale; (void)splits;
++#endif
++}
++
++}
+diff --git a/engine/src/glimmer/glimmer_engine.cu b/engine/src/glimmer/glimmer_engine.cu
+index fac58cf..4da53a6 100644
+--- a/engine/src/glimmer/glimmer_engine.cu
++++ b/engine/src/glimmer/glimmer_engine.cu
+@@ -13,6 +13,7 @@
+ #include "glimmer_ada_sm89.cuh"
+ #include "glimmer_ampere_sm86.cuh"
+ #include "glimmer_attn70.cuh"
++#include "glimmer_attn70_v2.cuh"
+ #include "glimmer_bitplane_head.cuh"
+ #include "glimmer_cond_loop.cuh"
+ #include "glimmer_cpu_ffn.hpp"
+@@ -3512,6 +3513,13 @@ struct GlimmerEngine::Impl {
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         kernels::split70::smem_bytes(8)));
+                     w.volta_split70_ok = true;
++                    if (sm70_attr_ok(kernels::k_split_attention70_v2<false>)) {
++                        GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
++                            kernels::k_split_attention70_v2<false>,
++                            cudaFuncAttributeMaxDynamicSharedMemorySize,
++                            kernels::split70v2::kSmemBytes));
++                    }
++
+                 }
+             }
+             if (use_kvq_tc_split && w.sm_major >= 8) {
+@@ -7712,11 +7720,23 @@ struct GlimmerEngine::Impl {
+                         const dim3 g1_v70(static_cast<unsigned>((T + 7) / 8),
+                                           static_cast<unsigned>(cfg.n_kv),
+                                           static_cast<unsigned>(splits));
+-                        kernels::k_split_attention70<false, 8, 16, true><<<g1_v70, 256,
+-                                                                           kernels::split70::smem_bytes(8), w.stream>>>(
+-                            w.q, w.cache_k[l], w.cache_v[l],
+-                            w.kv_part_o, w.kv_part_m, w.kv_part_l,
+-                            w.d_pos, T, cfg.n_head, cfg.n_kv, sw_win, kv_cap, attn_scale, splits);
++                        static const bool decode_attn_v2 = []() {
++                            const char* e = std::getenv("GLIMMER_DECODE_ATTN_V2");
++                            return e && e[0] == '1';
++                        }();
++                        if (decode_attn_v2) {
++                            kernels::k_split_attention70_v2<false><<<g1_v70, 256,
++                                                                    kernels::split70v2::kSmemBytes, w.stream>>>(
++                                w.q, w.cache_k[l], w.cache_v[l],
++                                w.kv_part_o, w.kv_part_m, w.kv_part_l,
++                                w.d_pos, T, cfg.n_head, cfg.n_kv, sw_win, kv_cap, attn_scale, splits);
++                        } else {
++                            kernels::k_split_attention70<false, 8, 16, true><<<g1_v70, 256,
++                                                                               kernels::split70::smem_bytes(8), w.stream>>>(
++                                w.q, w.cache_k[l], w.cache_v[l],
++                                w.kv_part_o, w.kv_part_m, w.kv_part_l,
++                                w.d_pos, T, cfg.n_head, cfg.n_kv, sw_win, kv_cap, attn_scale, splits);
++                        }
+                         GLIMMER_CUDA_CHECK(cudaGetLastError());
+                     } else if (use_fast_exp2) {
+                         kernels::k_gqa_attention_fp16_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
+-- 
+2.54.0.windows.1
+

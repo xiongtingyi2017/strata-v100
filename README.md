@@ -31,7 +31,9 @@
 - **[TUNING.md](TUNING.md)**：双模型完整调优思路、内核与调度机理、正负收益实测表、已证伪的弯路（避免重复踩坑），以及 Volta 平台专属的经验教训。
 - **[bench/bench_profile.py](bench/bench_profile.py)**：可复用的冷 prefill / decode 基准脚本（自动防缓存命中、支持 `--spawn` 隔离实例对比不同 env 与参数，测完只清理自身进程树）。
 - **Glimmer 逐轮优化交接记录**：[glimmer-TP-优化总结与交接文档.md](glimmer-TP-优化总结与交接文档.md)（过程档案，部分临时测试脚本已随收官清理）。
+- **Strata 0.2.45 升级与 Glimmer 长上下文调优（2026-12-30 最新）**：[Strata-0245-V100调优与长上下文优化.md](Strata-0245-V100调优与长上下文优化.md)；配套源码补丁包（基于上游 `v0.2.45`，含 v6.3 FFN TP 合并与 Decode 注意力 v2 内核）在 [patches/v100-0245/](patches/v100-0245/)。
 
 ## 核心成果速览
+- **最新（Strata 0.2.45 / engine 0.1.97 + 本地补丁，2026-12-30 实测）**：Glimmer 长上下文 decode 大幅改善——32 万代码冷提示 decode 43.0 → **72.3 t/s**（+68%），32 万中文对话 decode 61.0/63.6 → **80.8/84.9 t/s**（+33~35%），16K/32K 代码任务 decode **195.8/174.3 t/s**；`--split-layer 26` 双卡流水均衡使 32 万冷 prefill 再提速 +2.7%（1551 t/s）。Qwen4 `--prefill 4096` 使 7.4K/8.1K 预填提升 +43%/+25%。详见 [Strata-0245-V100调优与长上下文优化.md](Strata-0245-V100调优与长上下文优化.md)。
 - Glimmer：相对修复后的初始默认基线，short decode 52.9 → ~81.7 t/s，16K decode ~109 → ~230~236 t/s，32K prefill ~2460 t/s；v6.3 在 22.74 万 token 冷 prefill 上再提速 +3.83%（1810 t/s），输出与基线逐字一致。
 - Qwen4：引擎 0.1.79 → 0.1.96 短对话 decode 提升 +8.2%；冷 prefill 在 ~2.8 万 / ~11.6 万 / ~18.8 万 tokens 分别提升 +8.1% / +4.1% / +4.5%（峰值达 ~5812 t/s），decode 速度不回退。
